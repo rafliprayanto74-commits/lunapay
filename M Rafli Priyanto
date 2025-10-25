@@ -1,0 +1,147 @@
+LUNAPAY/
+├─ backend/             → Server utama (Node.js + Express + Blockchain)
+│  ├─ index.js
+│  ├─ package.json
+│  ├─ .env
+│  ├─ contracts/
+│  │  └─ ReceiptRegistry.sol
+│  ├─ scripts/
+│  │  └─ deploy.js
+│  └─ models/
+│     └─ Transaction.js
+│
+└─ frontend/            → Tampilan web (HTML, JS, CSS, React optional)
+   ├─ index.html
+   ├─ app.js
+   ├─ style.css
+   └─ qr.js
+// backend/index.js
+import express from "express";
+import dotenv from "dotenv";
+import cors from "cors";
+import bodyParser from "body-parser";
+import { Web3Storage, File } from "web3.storage";
+import { ethers } from "ethers";
+import Transaction from "./models/Transaction.js";
+
+dotenv.config();
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json());
+
+const provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
+const wallet = new ethers.Wallet(process.env.PRIVATE_KEY, provider);
+const abi = [ "function storeReceipt(string memory cid) public" ];
+const contract = new ethers.Contract(process.env.CONTRACT_ADDRESS, abi, wallet);
+
+const web3storage = new Web3Storage({ token: process.env.W3S_TOKEN });
+
+app.post("/api/receipt", async (req, res) => {
+  try {
+    const { data } = req.body;
+    const file = new File([JSON.stringify(data)], "receipt.json", { type: "application/json" });
+    const cid = await web3storage.put([file]);
+    const tx = await contract.storeReceipt(cid);
+    await tx.wait();
+
+    const newTx = new Transaction({
+      amount: data.total,
+      items: data.items,
+      cid,
+      blockchainTx: tx.hash,
+      date: new Date()
+    });
+    await newTx.save();
+
+    res.json({ success: true, cid, txHash: tx.hash });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/receipt/:cid", async (req, res) => {
+  const { cid } = req.params;
+  const url = `https://${cid}.ipfs.w3s.link/receipt.json`;
+  res.redirect(url);
+});
+
+app.listen(process.env.PORT || 4000, () => console.log("✅ LUNAPAY backend running"));
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract ReceiptRegistry {
+    struct Receipt {
+        string cid;
+        address cashier;
+        uint timestamp;
+    }
+
+    mapping(string => Receipt) public receipts;
+
+    event ReceiptStored(string cid, address indexed cashier, uint timestamp);
+
+    function storeReceipt(string memory cid) public {
+        receipts[cid] = Receipt(cid, msg.sender, block.timestamp);
+        emit ReceiptStored(cid, msg.sender, block.timestamp);
+    }
+
+    function getReceipt(string memory cid) public view returns (Receipt memory) {
+        return receipts[cid];
+    }
+}
+<!-- frontend/index.html -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>LUNAPAY</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <h1>LUNAPAY CASHIER</h1>
+
+  <form id="transactionForm">
+    <div id="items"></div>
+    <button type="button" id="addItem">Tambah Barang</button>
+    <button type="submit">Simpan Transaksi</button>
+  </form>
+
+  <div id="qrResult"></div>
+
+  <script src="app.js"></script>
+  <script src="qr.js"></script>
+</body>
+</html>
+// frontend/app.js
+const BACKEND_URL = "https://lunapay-backend.onrender.com";
+const form = document.getElementById("transactionForm");
+const itemsDiv = document.getElementById("items");
+const qrResult = document.getElementById("qrResult");
+
+document.getElementById("addItem").onclick = () => {
+  const div = document.createElement("div");
+  div.innerHTML = `<input placeholder="Nama Barang"> <input placeholder="Harga" type="number">`;
+  itemsDiv.appendChild(div);
+};
+
+form.onsubmit = async (e) => {
+  e.preventDefault();
+  const items = [...itemsDiv.querySelectorAll("div")].map(d => ({
+    name: d.children[0].value,
+    price: +d.children[1].value
+  }));
+  const total = items.reduce((a, b) => a + b.price, 0);
+
+  const res = await fetch(`${BACKEND_URL}/api/receipt`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ data: { items, total } })
+  });
+
+  const result = await res.json();
+  qrResult.innerHTML = `<p>Struk digital tersimpan!</p><div id="qrcode"></div>`;
+  new QRCode(document.getElementById("qrcode"), `${BACKEND_URL}/api/receipt/${result.cid}`);
+};
+
